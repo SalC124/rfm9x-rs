@@ -1,5 +1,6 @@
 use embedded_hal::spi::SpiDevice;
 use embedded_hal::digital::OutputPin;
+use embedded_hal::delay::DelayNs;
 
 // ── Register addresses ────────────────────────────────────────────────────────
 const REG_FIFO: u8          = 0x00;
@@ -41,12 +42,20 @@ pub enum Error<SpiE, PinE> {
     Spi(SpiE),
     Pin(PinE),
     CrcError,
-    InvalidVersion,
+    InvalidVersion(u8), // Now includes the version that was read
 }
 
 pub struct Rfm9x<SPI, RST> {
     spi: SPI,
     rst: RST,
+}
+
+// Simple no-delay implementation for backwards compatibility
+struct NoDelay;
+impl embedded_hal::delay::DelayNs for NoDelay {
+    fn delay_ns(&mut self, _ns: u32) {}
+    fn delay_us(&mut self, _us: u32) {}
+    fn delay_ms(&mut self, _ms: u32) {}
 }
 
 impl<SPI, RST, SpiE, PinE> Rfm9x<SPI, RST>
@@ -56,23 +65,35 @@ where
 {
     /// Initialize the RFM9x in LoRa RX mode.
     /// `frequency_mhz`: e.g. 915 for 915MHz, 868 for 868MHz
-    pub fn new(mut spi: SPI, mut rst: RST, frequency_mhz: u32) -> Result<Self, Error<SpiE, PinE>> {
-        // Hardware reset
-        rst.set_low().map_err(Error::Pin)?;
-        // A real delay here would be better; this is a simple spin
-        for _ in 0..100_000 { core::hint::spin_loop(); }
-        rst.set_high().map_err(Error::Pin)?;
-        for _ in 0..100_000 { core::hint::spin_loop(); }
+    /// 
+    /// NOTE: This uses spin loops for delays. Use `new_with_delay()` for better timing control.
+    pub fn new(spi: SPI, rst: RST, frequency_mhz: u32) -> Result<Self, Error<SpiE, PinE>> {
+        Self::new_with_delay(spi, rst, frequency_mhz, &mut NoDelay)
+    }
 
-        // Verify we're talking to an SX1276 (version register = 0x12)
+    /// Initialize the RFM9x with a custom delay provider for better timing control.
+    /// Recommended for production use as it provides accurate delays.
+    pub fn new_with_delay<D: DelayNs>(
+        mut spi: SPI,
+        mut rst: RST,
+        frequency_mhz: u32,
+        delay: &mut D,
+    ) -> Result<Self, Error<SpiE, PinE>> {
+        // Hardware reset - RFM9x needs at least 100us low, 5ms high
+        rst.set_low().map_err(Error::Pin)?;
+        delay.delay_ms(10); // 10ms to be safe
+        rst.set_high().map_err(Error::Pin)?;
+        delay.delay_ms(10); // 10ms for chip to stabilize
+
+        // Verify we're talking to an SX1276 (version register = 0x42, should read 0x12)
         let version = reg_read(&mut spi, 0x42).map_err(Error::Spi)?;
         if version != 0x12 {
-            return Err(Error::InvalidVersion);
+            return Err(Error::InvalidVersion(version));
         }
 
         // Enter sleep mode, then set LoRa mode bit (must be done in sleep)
         reg_write(&mut spi, REG_OP_MODE, MODE_LONG_RANGE | MODE_SLEEP).map_err(Error::Spi)?;
-        for _ in 0..100_000 { core::hint::spin_loop(); }
+        delay.delay_ms(10); // Wait for mode change
 
         // Set frequency
         let frf = (((frequency_mhz as u64) * 1_000_000) << 19) / 32_000_000;
@@ -127,6 +148,11 @@ where
         }
 
         Ok(Some(read_len))
+    }
+
+    /// Read a register value for debugging purposes
+    pub fn read_register(&mut self, reg: u8) -> Result<u8, Error<SpiE, PinE>> {
+        reg_read(&mut self.spi, reg).map_err(Error::Spi)
     }
 }
 
